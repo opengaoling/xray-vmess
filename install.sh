@@ -204,7 +204,7 @@ generate_config() {
     VMESS_UUID=$($XRAY_BIN_PATH uuid)
 
     # Generate VMess WS path
-    VMESS_WS_PATH="/vmess_$($XRAY_BIN_PATH uuid | tr -d '-' | head -c 8)"
+    VMESS_WS_PATH="/$($XRAY_BIN_PATH uuid | tr -d '-' | head -c 8)"
 
     cat > "$XRAY_CONFIG_FILE" <<EOF
 {

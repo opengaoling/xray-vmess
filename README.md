@@ -17,7 +17,7 @@ curl -sL https://raw.githubusercontent.com/opengaoling/xray-vmess/main/install.s
 安装后自动生成随机高位端口（50000+）的两个 VMess 节点（共用同一 UUID）：
 
 - **VMess TCP**：直连节点，适合直接通过 IP 高速连接。
-- **VMess WS**：WebSocket 节点，带随机路径（`/vmess_xxx`），适合套 Cloudflare CDN 或配合反代使用。
+- **VMess WS**：WebSocket 节点，带随机路径（如 `/a1b2c3d4`），适合套 Cloudflare CDN 或配合反代使用。
 - **Caddy 前置反代 + 自动 TLS 证书**：内置 Caddy 作为前置反代（监听 80/443），添加域名后自动申请与续期 HTTPS 证书，并将对应 WebSocket 路径流量反代至本地 Xray WS 端口，同时提供伪装回落页面与 `VMess WS+TLS (443)` 分享链接和二维码。
 
 安装完成后输出分享链接与二维码，同时保存到 `${XRAY_ETC_DIR}/share_link.txt`。
@@ -40,7 +40,7 @@ curl -sL https://raw.githubusercontent.com/opengaoling/xray-vmess/main/install.s
 
 ## 📖 套 Cloudflare 部署示例
 
-1. 安装脚本，记下 VMess WS 端口与路径（`/vmess_xxx`）。
+1. 安装脚本，记下 VMess WS 端口与随机路径（如 `/a1b2c3d4`）。
 2. Cloudflare 解析域名到 VPS IP（灰云直连，或橙云走 CDN；如使用 Caddy 443 反代建议 Cloudflare SSL/TLS 模式设为 **Full** / **Full (strict)**）。
 3. 客户端使用 VMess WS 或 VMess WS+TLS 分享链接，地址填域名。
 
