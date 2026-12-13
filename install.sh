@@ -22,6 +22,11 @@ if $IS_MACOS; then
     XRAY_LOG_DIR="$HOME/.local/state/xray/log"
     XRAY_SHORTCUT_PATH="${XRAY_BIN_DIR}/xr"
     LAUNCHD_FILE="$HOME/Library/LaunchAgents/com.xray.service.plist"
+    CADDY_BIN_PATH="${XRAY_BIN_DIR}/caddy"
+    CADDY_ETC_DIR="${XRAY_ETC_DIR}/caddy"
+    CADDY_DATA_DIR="${XRAY_ETC_DIR}/caddy-data"
+    CADDY_LOG_DIR="${XRAY_LOG_DIR}"
+    CADDY_LAUNCHD_FILE="$HOME/Library/LaunchAgents/com.xray.caddy.service.plist"
 elif $IS_ROOT; then
     XRAY_BIN_DIR="/usr/local/bin"
     XRAY_BIN_PATH="${XRAY_BIN_DIR}/xray"
@@ -30,12 +35,21 @@ elif $IS_ROOT; then
     XRAY_SHORTCUT_PATH="${XRAY_BIN_DIR}/xr"
     SYSTEMD_FILE="/etc/systemd/system/xray.service"
     SYSTEMCTL_CMD="systemctl"
-    
+    CADDY_BIN_PATH="${XRAY_BIN_DIR}/caddy"
+    CADDY_ETC_DIR="${XRAY_ETC_DIR}/caddy"
+    CADDY_DATA_DIR="/usr/local/share/xray-caddy"
+    CADDY_LOG_DIR="${XRAY_LOG_DIR}"
+    CADDY_SERVICE_NAME="xray-caddy"
+    CADDY_SYSTEMD_FILE="/etc/systemd/system/${CADDY_SERVICE_NAME}.service"
+
     if [[ -f /etc/openwrt_release ]]; then
         XRAY_BIN_DIR="/usr/bin"
         XRAY_BIN_PATH="${XRAY_BIN_DIR}/xray"
         XRAY_ETC_DIR="/etc/xray"
         XRAY_SHORTCUT_PATH="${XRAY_BIN_DIR}/xr"
+        CADDY_BIN_PATH="${XRAY_BIN_DIR}/caddy"
+        CADDY_ETC_DIR="${XRAY_ETC_DIR}/caddy"
+        CADDY_DATA_DIR="${XRAY_ETC_DIR}/caddy-data"
     fi
 else
     XRAY_BIN_DIR="$HOME/.local/bin"
@@ -45,10 +59,23 @@ else
     XRAY_SHORTCUT_PATH="${XRAY_BIN_DIR}/xr"
     SYSTEMD_FILE="$HOME/.config/systemd/user/xray.service"
     SYSTEMCTL_CMD="systemctl --user"
+    CADDY_BIN_PATH="${XRAY_BIN_DIR}/caddy"
+    CADDY_ETC_DIR="${XRAY_ETC_DIR}/caddy"
+    CADDY_DATA_DIR="${XRAY_ETC_DIR}/caddy-data"
+    CADDY_LOG_DIR="${XRAY_LOG_DIR}"
+    CADDY_SERVICE_NAME="xray-caddy"
+    CADDY_SYSTEMD_FILE="$HOME/.config/systemd/user/${CADDY_SERVICE_NAME}.service"
 fi
 
 XRAY_CONFIG_FILE="${XRAY_ETC_DIR}/config.json"
 XRAY_SHARE_LINK_FILE="${XRAY_ETC_DIR}/share_link.txt"
+CADDY_CONFIG_FILE="${CADDY_ETC_DIR}/Caddyfile"
+DOMAINS_FILE="${CADDY_ETC_DIR}/domains.txt"
+CADDY_EMAIL_FILE="${CADDY_ETC_DIR}/acme_email.txt"
+SCRIPT_SOURCE_PATH=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    SCRIPT_SOURCE_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/$(basename "${BASH_SOURCE[0]}")"
+fi
 
 check_root() {
     if ! $IS_ROOT; then
@@ -82,15 +109,15 @@ install_dependencies() {
     if $IS_ROOT; then
         if [[ -f /etc/debian_version ]]; then
             apt-get update
-            apt-get install -y curl wget tar unzip jq net-tools qrencode procps gawk
+            apt-get install -y curl wget tar unzip jq net-tools qrencode procps gawk openssl ca-certificates
         elif [[ -f /etc/redhat-release ]]; then
-            yum install -y curl wget tar unzip jq net-tools qrencode procps
+            yum install -y curl wget tar unzip jq net-tools qrencode procps openssl ca-certificates
         elif [[ -f /etc/openwrt_release ]] || [[ -f /etc/opkg.conf ]]; then
             opkg update
             opkg install bash curl wget-ssl unzip jq ca-bundle net-tools-netstat qrencode
         elif [[ -f /etc/alpine-release ]]; then
             apk update
-            apk add bash curl wget tar unzip jq util-linux net-tools qrencode ca-certificates
+            apk add bash curl wget tar unzip jq util-linux net-tools qrencode openssl ca-certificates
         else
             echo -e "${RED}Unsupported OS for automatic dependency installation. Please install manually.${PLAIN}"
         fi
@@ -377,7 +404,11 @@ is_running() {
 create_shortcut() {
     echo -e "${YELLOW}Creating shortcut 'xr'...${PLAIN}"
     mkdir -p "$(dirname "$XRAY_SHORTCUT_PATH")"
-    if command -v wget >/dev/null 2>&1; then
+    if [[ -f "$SCRIPT_SOURCE_PATH" ]]; then
+        if [[ "$SCRIPT_SOURCE_PATH" != "$XRAY_SHORTCUT_PATH" ]]; then
+            cp "$SCRIPT_SOURCE_PATH" "$XRAY_SHORTCUT_PATH"
+        fi
+    elif command -v wget >/dev/null 2>&1; then
         wget -O "$XRAY_SHORTCUT_PATH" https://raw.githubusercontent.com/opengaoling/xray-vmess/main/install.sh
     else
         curl -fL -o "$XRAY_SHORTCUT_PATH" https://raw.githubusercontent.com/opengaoling/xray-vmess/main/install.sh
@@ -407,18 +438,17 @@ show_info() {
         return
     fi
 
-    if [[ -z "$VMESS_UUID" ]] || [[ "$VMESS_UUID" == "null" ]]; then
-        VMESS_UUID=$(jq -r '.inbounds[0].settings.clients[0].id' "$XRAY_CONFIG_FILE")
-        VMESS_PORT=$(jq -r '.inbounds[0].port' "$XRAY_CONFIG_FILE")
-        VMESS_WS_PORT=$(jq -r '.inbounds[1].port' "$XRAY_CONFIG_FILE")
-        VMESS_WS_PATH=$(jq -r '.inbounds[1].streamSettings.wsSettings.path' "$XRAY_CONFIG_FILE")
-    fi
+    VMESS_UUID=$(jq -r '.inbounds[0].settings.clients[0].id' "$XRAY_CONFIG_FILE")
+    VMESS_PORT=$(jq -r '.inbounds[0].port' "$XRAY_CONFIG_FILE")
+    VMESS_WS_PORT=$(jq -r '.inbounds[1].port' "$XRAY_CONFIG_FILE")
+    VMESS_WS_PATH=$(jq -r '.inbounds[1].streamSettings.wsSettings.path' "$XRAY_CONFIG_FILE")
 
     # Get IP
     IP=$(curl -s4 -m 5 ifconfig.me || curl -s4 -m 5 api.ip.sb/ip)
 
     # Get ISP Info (Remark)
     REMARK=$(curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip" | tr -d '\n' | awk -F\" '{c="";i="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="isp")i=$(x+2)};if(c&&i)print c"-"i}' | sed 's/ /_/g' || curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://ipapi.co/json" | tr -d '\n' | awk -F\" '{c="";o="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="org")o=$(x+2)};if(c&&o)print c"-"o}' | sed 's/ /_/g' || echo "VPS")
+    [[ -z "$REMARK" ]] && REMARK="VPS"
 
     VMESS_SHARE_LINK=$(printf '%s' "{\"v\":\"2\",\"ps\":\"${REMARK}_vmess\",\"add\":\"${IP}\",\"port\":\"${VMESS_PORT}\",\"id\":\"${VMESS_UUID}\",\"aid\":\"0\",\"scy\":\"aes-128-gcm\",\"net\":\"tcp\",\"type\":\"none\",\"host\":\"\",\"path\":\"\",\"tls\":\"\",\"sni\":\"\",\"alpn\":\"\"}" | base64 | tr -d '\r\n')
     VMESS_LINK="vmess://${VMESS_SHARE_LINK}"
@@ -438,11 +468,29 @@ show_info() {
     echo -e "${GREEN}${VMESS_LINK}${PLAIN}"
     echo -e "--------------vmess WS Share Link---------------"
     echo -e "${GREEN}${VMESS_WS_LINK}${PLAIN}"
-    echo -e "------------------------------------------------"
 
     # Save share links to file
     echo "VMESS: ${VMESS_LINK}" > "$XRAY_SHARE_LINK_FILE"
     echo "VMESS_WS: ${VMESS_WS_LINK}" >> "$XRAY_SHARE_LINK_FILE"
+
+    if [[ -s "$DOMAINS_FILE" ]]; then
+        local domain tls_share_link tls_link
+        while IFS= read -r domain; do
+            [[ -z "$domain" ]] && continue
+            tls_share_link=$(printf '%s' "{\"v\":\"2\",\"ps\":\"${REMARK}_ws_tls_${domain}\",\"add\":\"${domain}\",\"port\":\"443\",\"id\":\"${VMESS_UUID}\",\"aid\":\"0\",\"scy\":\"aes-128-gcm\",\"net\":\"ws\",\"type\":\"none\",\"host\":\"${domain}\",\"path\":\"${VMESS_WS_PATH}\",\"tls\":\"tls\",\"sni\":\"${domain}\",\"alpn\":\"\"}" | base64 | tr -d '\r\n')
+            tls_link="vmess://${tls_share_link}"
+
+            if command -v qrencode >/dev/null; then
+                echo -e ""
+                echo -e "${YELLOW}VMess WS+TLS QR Code (${domain}):${PLAIN}"
+                qrencode -t ANSIUTF8 "${tls_link}"
+            fi
+            echo -e "--------vmess WS+TLS Share Link (${domain})--------"
+            echo -e "${GREEN}${tls_link}${PLAIN}"
+            echo "VMESS_WS_TLS_${domain}: ${tls_link}" >> "$XRAY_SHARE_LINK_FILE"
+        done < "$DOMAINS_FILE"
+    fi
+    echo -e "------------------------------------------------"
 }
 
 open_port() {
@@ -462,12 +510,12 @@ open_port() {
     echo -e "${YELLOW}Opening port $port...${PLAIN}"
 
     if [[ -f /etc/openwrt_release ]]; then
-        uci set firewall.xray=rule
-        uci set firewall.xray.name='xray'
-        uci set firewall.xray.src='wan'
-        uci set firewall.xray.dest_port="$port"
-        uci set firewall.xray.proto='tcp'
-        uci set firewall.xray.target='ACCEPT'
+        uci set "firewall.xray_${port}=rule"
+        uci set "firewall.xray_${port}.name=xray_${port}"
+        uci set "firewall.xray_${port}.src=wan"
+        uci set "firewall.xray_${port}.dest_port=${port}"
+        uci set "firewall.xray_${port}.proto=tcp"
+        uci set "firewall.xray_${port}.target=ACCEPT"
         uci commit firewall
         /etc/init.d/firewall restart
     elif command -v ufw >/dev/null; then
@@ -494,7 +542,8 @@ close_port() {
     echo -e "${YELLOW}Closing port $port...${PLAIN}"
 
     if [[ -f /etc/openwrt_release ]]; then
-        uci delete firewall.xray
+        uci -q delete "firewall.xray_${port}" || true
+        uci -q delete firewall.xray || true
         uci commit firewall
         /etc/init.d/firewall restart
     elif command -v ufw >/dev/null; then
@@ -594,6 +643,618 @@ validate_iptables_rules_file() {
     fi
 }
 
+is_caddy_installed() {
+    [[ -x "$CADDY_BIN_PATH" ]]
+}
+
+is_caddy_running() {
+    if $IS_MACOS; then
+        launchctl list com.xray.caddy.service >/dev/null 2>&1
+        return $?
+    elif [[ -n "${CADDY_SYSTEMD_FILE:-}" && -f "$CADDY_SYSTEMD_FILE" ]]; then
+        $SYSTEMCTL_CMD is-active "$CADDY_SERVICE_NAME" >/dev/null 2>&1
+        return $?
+    else
+        pgrep -f "caddy run.*${CADDY_CONFIG_FILE}" >/dev/null 2>&1
+        return $?
+    fi
+}
+
+install_caddy() {
+    if is_caddy_installed; then
+        echo -e "${GREEN}Caddy is already installed: ${CADDY_BIN_PATH}${PLAIN}"
+        mkdir -p "$CADDY_ETC_DIR" "$CADDY_DATA_DIR" "$CADDY_LOG_DIR"
+        return 0
+    fi
+
+    echo -e "${YELLOW}Downloading Caddy...${PLAIN}"
+    local latest_tag caddy_ver os_asset arch_asset download_url
+    latest_tag=$(curl -sL "https://api.github.com/repos/caddyserver/caddy/releases/latest" | jq -r '.tag_name // empty' 2>/dev/null)
+    if [[ -z "$latest_tag" ]]; then
+        local effective_url
+        effective_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/caddyserver/caddy/releases/latest" 2>/dev/null || true)
+        latest_tag="${effective_url##*/}"
+    fi
+    if [[ -z "$latest_tag" || "$latest_tag" == "latest" ]]; then
+        echo -e "${RED}Failed to fetch latest Caddy version.${PLAIN}"
+        return 1
+    fi
+    caddy_ver="${latest_tag#v}"
+    echo -e "${GREEN}Latest Caddy version: ${latest_tag}${PLAIN}"
+
+    os_asset="linux"
+    if $IS_MACOS; then
+        os_asset="mac"
+    fi
+
+    case "$(uname -m)" in
+        x86_64|amd64) arch_asset="amd64" ;;
+        aarch64|arm64) arch_asset="arm64" ;;
+        *)
+            echo -e "${RED}Unsupported architecture for Caddy: $(uname -m)${PLAIN}"
+            return 1
+            ;;
+    esac
+
+    download_url="https://github.com/caddyserver/caddy/releases/download/${latest_tag}/caddy_${caddy_ver}_${os_asset}_${arch_asset}.tar.gz"
+
+    rm -rf /tmp/caddy
+    mkdir -p /tmp/caddy
+    if command -v wget >/dev/null 2>&1; then
+        wget -O /tmp/caddy/caddy.tar.gz "$download_url"
+    else
+        curl -fL -o /tmp/caddy/caddy.tar.gz "$download_url"
+    fi
+
+    if [[ $? -ne 0 ]]; then
+        echo -e "${RED}Caddy download failed.${PLAIN}"
+        rm -rf /tmp/caddy
+        return 1
+    fi
+
+    if ! tar -xzf /tmp/caddy/caddy.tar.gz -C /tmp/caddy || [[ ! -f /tmp/caddy/caddy ]]; then
+        echo -e "${RED}Failed to extract Caddy binary.${PLAIN}"
+        rm -rf /tmp/caddy
+        return 1
+    fi
+
+    mkdir -p "$XRAY_BIN_DIR" "$CADDY_ETC_DIR" "$CADDY_DATA_DIR" "$CADDY_LOG_DIR"
+    mv /tmp/caddy/caddy "$CADDY_BIN_PATH"
+    chmod +x "$CADDY_BIN_PATH"
+    rm -rf /tmp/caddy
+    echo -e "${GREEN}Caddy installed at ${CADDY_BIN_PATH}${PLAIN}"
+}
+
+generate_caddyfile() {
+    if [[ ! -f "$XRAY_CONFIG_FILE" ]]; then
+        echo -e "${RED}Xray config not found!${PLAIN}"
+        return 1
+    fi
+
+    mkdir -p "$CADDY_ETC_DIR" "$CADDY_DATA_DIR" "$CADDY_LOG_DIR"
+
+    if [[ ! -s "$DOMAINS_FILE" ]]; then
+        : > "$CADDY_CONFIG_FILE"
+        return 0
+    fi
+
+    local ws_port ws_path acme_email=""
+    ws_port=$(jq -r '.inbounds[1].port' "$XRAY_CONFIG_FILE")
+    ws_path=$(jq -r '.inbounds[1].streamSettings.wsSettings.path' "$XRAY_CONFIG_FILE")
+    if [[ -f "$CADDY_EMAIL_FILE" ]]; then
+        acme_email=$(tr -d '[:space:]' < "$CADDY_EMAIL_FILE")
+    fi
+
+    {
+        echo "{"
+        echo "    log default {"
+        echo "        output file ${CADDY_LOG_DIR}/caddy.log {"
+        echo "            roll_size 10mb"
+        echo "            roll_keep 3"
+        echo "        }"
+        echo "        level INFO"
+        echo "    }"
+        if [[ -n "$acme_email" ]]; then
+            echo "    email ${acme_email}"
+        fi
+        echo "}"
+        echo ""
+
+        local domain
+        while IFS= read -r domain; do
+            [[ -z "$domain" ]] && continue
+            cat <<EOF
+${domain} {
+    @vmess_ws {
+        path ${ws_path}
+    }
+    handle @vmess_ws {
+        reverse_proxy 127.0.0.1:${ws_port}
+    }
+    handle {
+        header Content-Type "text/html; charset=utf-8"
+        respond "<!DOCTYPE html><html><head><title>Welcome</title></head><body><h1>It works!</h1></body></html>" 200
+    }
+}
+
+EOF
+        done < "$DOMAINS_FILE"
+    } > "$CADDY_CONFIG_FILE"
+}
+
+validate_caddyfile() {
+    XDG_DATA_HOME="$CADDY_DATA_DIR" XDG_CONFIG_HOME="${CADDY_ETC_DIR}/config" \
+        "$CADDY_BIN_PATH" validate --config "$CADDY_CONFIG_FILE" --adapter caddyfile >/dev/null 2>&1
+}
+
+setup_caddy_service() {
+    echo -e "${YELLOW}Setting up Caddy service...${PLAIN}"
+    mkdir -p "$CADDY_ETC_DIR/config" "$CADDY_DATA_DIR" "$CADDY_LOG_DIR"
+
+    if $IS_MACOS; then
+        mkdir -p "$(dirname "$CADDY_LAUNCHD_FILE")"
+        cat > "$CADDY_LAUNCHD_FILE" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.xray.caddy.service</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>XDG_DATA_HOME</key>
+        <string>${CADDY_DATA_DIR}</string>
+        <key>XDG_CONFIG_HOME</key>
+        <string>${CADDY_ETC_DIR}/config</string>
+    </dict>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${CADDY_BIN_PATH}</string>
+        <string>run</string>
+        <string>--environ</string>
+        <string>--config</string>
+        <string>${CADDY_CONFIG_FILE}</string>
+        <string>--adapter</string>
+        <string>caddyfile</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>${CADDY_LOG_DIR}/caddy_launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>${CADDY_LOG_DIR}/caddy_launchd.err</string>
+</dict>
+</plist>
+EOF
+        launchctl unload -w "$CADDY_LAUNCHD_FILE" >/dev/null 2>&1 || true
+        launchctl load -w "$CADDY_LAUNCHD_FILE"
+    elif $IS_ROOT && [[ -f /etc/openwrt_release ]]; then
+        cat > "/etc/init.d/xray-caddy" <<EOF
+#!/bin/sh /etc/rc.common
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG=${CADDY_BIN_PATH}
+CONF=${CADDY_CONFIG_FILE}
+
+start_service() {
+	procd_open_instance
+	procd_set_param env XDG_DATA_HOME="${CADDY_DATA_DIR}" XDG_CONFIG_HOME="${CADDY_ETC_DIR}/config"
+	procd_set_param command "\$PROG" run --environ --config "\$CONF" --adapter caddyfile
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param user root
+	procd_close_instance
+}
+EOF
+        chmod +x /etc/init.d/xray-caddy
+        /etc/init.d/xray-caddy enable
+        /etc/init.d/xray-caddy restart
+    elif $IS_ROOT && [[ -f /etc/alpine-release ]]; then
+        cat > "/etc/init.d/xray-caddy" <<EOF
+#!/sbin/openrc-run
+
+name="xray-caddy"
+description="Caddy Reverse Proxy for Xray"
+command="${CADDY_BIN_PATH}"
+command_args="run --environ --config ${CADDY_CONFIG_FILE} --adapter caddyfile"
+command_background=true
+pidfile="/run/xray-caddy.pid"
+
+export XDG_DATA_HOME="${CADDY_DATA_DIR}"
+export XDG_CONFIG_HOME="${CADDY_ETC_DIR}/config"
+
+depend() {
+    need net
+    use dns
+}
+EOF
+        chmod +x /etc/init.d/xray-caddy
+        rc-update add xray-caddy default
+        service xray-caddy restart
+    elif [[ -f /etc/openwrt_release ]] || [[ -f /etc/alpine-release ]]; then
+        echo -e "${RED}Error: Non-root Caddy service setup is not supported on OpenWrt/Alpine.${PLAIN}"
+        return 1
+    else
+        if ! $IS_ROOT; then
+            mkdir -p "$(dirname "$CADDY_SYSTEMD_FILE")"
+        fi
+
+        cat > "$CADDY_SYSTEMD_FILE" <<EOF
+[Unit]
+Description=Caddy Reverse Proxy for Xray
+Documentation=https://caddyserver.com/docs/
+After=network.target network-online.target xray.service
+Wants=network-online.target
+
+[Service]
+$( $IS_ROOT && echo "User=root" )
+Environment=XDG_DATA_HOME=${CADDY_DATA_DIR}
+Environment=XDG_CONFIG_HOME=${CADDY_ETC_DIR}/config
+$( $IS_ROOT && echo "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE" )
+$( $IS_ROOT && echo "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE" )
+NoNewPrivileges=true
+ExecStart=${CADDY_BIN_PATH} run --environ --config ${CADDY_CONFIG_FILE} --adapter caddyfile
+ExecReload=${CADDY_BIN_PATH} reload --config ${CADDY_CONFIG_FILE} --adapter caddyfile --force
+TimeoutStopSec=5s
+LimitNOFILE=1048576
+Restart=on-failure
+
+[Install]
+$( $IS_ROOT && echo "WantedBy=multi-user.target" || echo "WantedBy=default.target" )
+EOF
+
+        $SYSTEMCTL_CMD daemon-reload
+        $SYSTEMCTL_CMD enable "$CADDY_SERVICE_NAME"
+        $SYSTEMCTL_CMD restart "$CADDY_SERVICE_NAME"
+    fi
+}
+
+reload_or_start_caddy() {
+    if $IS_MACOS; then
+        if [[ ! -f "$CADDY_LAUNCHD_FILE" ]] || ! is_caddy_running; then
+            setup_caddy_service
+        else
+            XDG_DATA_HOME="$CADDY_DATA_DIR" XDG_CONFIG_HOME="${CADDY_ETC_DIR}/config" \
+                "$CADDY_BIN_PATH" reload --config "$CADDY_CONFIG_FILE" --adapter caddyfile --force >/dev/null 2>&1 \
+                || setup_caddy_service
+        fi
+    elif $IS_ROOT && ([[ -f /etc/openwrt_release ]] || [[ -f /etc/alpine-release ]]); then
+        if [[ ! -f /etc/init.d/xray-caddy ]] || ! is_caddy_running; then
+            setup_caddy_service
+        else
+            XDG_DATA_HOME="$CADDY_DATA_DIR" XDG_CONFIG_HOME="${CADDY_ETC_DIR}/config" \
+                "$CADDY_BIN_PATH" reload --config "$CADDY_CONFIG_FILE" --adapter caddyfile --force >/dev/null 2>&1 \
+                || /etc/init.d/xray-caddy restart
+        fi
+    else
+        if [[ ! -f "$CADDY_SYSTEMD_FILE" ]] || ! is_caddy_running; then
+            setup_caddy_service
+        else
+            $SYSTEMCTL_CMD reload "$CADDY_SERVICE_NAME" >/dev/null 2>&1 || $SYSTEMCTL_CMD restart "$CADDY_SERVICE_NAME"
+        fi
+    fi
+}
+
+stop_caddy_service() {
+    if $IS_MACOS; then
+        [[ -f "$CADDY_LAUNCHD_FILE" ]] && launchctl unload -w "$CADDY_LAUNCHD_FILE" >/dev/null 2>&1 || true
+    elif $IS_ROOT && ([[ -f /etc/openwrt_release ]] || [[ -f /etc/alpine-release ]]); then
+        [[ -f /etc/init.d/xray-caddy ]] && /etc/init.d/xray-caddy stop >/dev/null 2>&1 || true
+    elif [[ -n "${CADDY_SYSTEMD_FILE:-}" && -f "$CADDY_SYSTEMD_FILE" ]]; then
+        $SYSTEMCTL_CMD stop "$CADDY_SERVICE_NAME" >/dev/null 2>&1 || true
+    fi
+}
+
+check_port_conflict_for_caddy() {
+    local p info
+    for p in 80 443; do
+        if port_in_use "$p"; then
+            if ! is_caddy_running; then
+                echo -e "${RED}Error: Port ${p} is already in use by another process:${PLAIN}"
+                if command -v ss >/dev/null 2>&1; then
+                    ss -tulnp 2>/dev/null | grep ":${p} " || true
+                elif command -v netstat >/dev/null 2>&1; then
+                    netstat -tulnp 2>/dev/null | grep ":${p} " || true
+                fi
+                echo -e "${YELLOW}Please stop the service using port ${p} (e.g., nginx/apache) before enabling Caddy.${PLAIN}"
+                return 1
+            else
+                if command -v ss >/dev/null 2>&1; then
+                    info=$(ss -tulnp 2>/dev/null | grep ":${p} " || true)
+                    if [[ -n "$info" ]] && ! echo "$info" | grep -qi "caddy"; then
+                        echo -e "${RED}Error: Port ${p} is occupied by a non-Caddy process:${PLAIN}"
+                        echo "$info"
+                        return 1
+                    fi
+                fi
+            fi
+        fi
+    done
+    return 0
+}
+
+normalize_domain() {
+    local d="$1"
+    d=$(echo "$d" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    d="${d#http://}"
+    d="${d#https://}"
+    d="${d%%/*}"
+    d="${d%%:*}"
+    echo "$d"
+}
+
+domain_invalid() {
+    local d="$1"
+    ! [[ "$d" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$ ]]
+}
+
+check_domain_dns() {
+    local domain="$1"
+    local server_ipv4 server_ipv6 resolved_ips=""
+
+    server_ipv4=$(curl -s4 -m 4 ifconfig.me 2>/dev/null || curl -s4 -m 4 api.ip.sb/ip 2>/dev/null || true)
+    server_ipv6=$(curl -s6 -m 4 ifconfig.me 2>/dev/null || true)
+
+    if command -v getent >/dev/null 2>&1; then
+        resolved_ips=$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+    elif command -v dig >/dev/null 2>&1; then
+        resolved_ips=$(dig +short "$domain" A "$domain" AAAA 2>/dev/null | sort -u | tr '\n' ' ')
+    elif command -v nslookup >/dev/null 2>&1; then
+        resolved_ips=$(nslookup "$domain" 2>/dev/null | awk '/^Address: / {print $2}' | sort -u | tr '\n' ' ')
+    fi
+
+    if [[ -z "$resolved_ips" ]]; then
+        echo -e "${YELLOW}Warning: Could not resolve DNS records for ${domain}.${PLAIN}"
+        read -p "Certificate issuance requires DNS pointing to this server. Continue anyway? [y/N]: " ans
+        [[ "$ans" =~ ^[Yy]$ ]]
+        return $?
+    fi
+
+    local matched=false
+    if [[ -n "$server_ipv4" ]] && echo " $resolved_ips " | grep -Fq " $server_ipv4 "; then
+        matched=true
+    fi
+    if [[ -n "$server_ipv6" ]] && echo " $resolved_ips " | grep -Fq " $server_ipv6 "; then
+        matched=true
+    fi
+
+    if ! $matched; then
+        echo -e "${YELLOW}Warning: ${domain} resolves to [${resolved_ips% }], which does not match this server IP (${server_ipv4:-unknown}${server_ipv6:+, $server_ipv6}).${PLAIN}"
+        echo -e "${YELLOW}If you use Cloudflare proxy (orange cloud), set SSL/TLS mode to 'Full' or use DNS-only during first cert issuance.${PLAIN}"
+        read -p "Continue anyway? [y/N]: " ans
+        [[ "$ans" =~ ^[Yy]$ ]]
+        return $?
+    fi
+    return 0
+}
+
+find_domain_cert_file() {
+    local domain="$1"
+    if [[ -d "${CADDY_DATA_DIR}/caddy/certificates" ]]; then
+        find "${CADDY_DATA_DIR}/caddy/certificates" -type f -name "${domain}.crt" 2>/dev/null | head -n 1
+    fi
+}
+
+verify_domain_cert() {
+    local domain="$1"
+    local cert_file="" attempt=0 max_attempts=15
+
+    echo -e "${YELLOW}Waiting for Caddy to obtain TLS certificate for ${domain} (up to 30s)...${PLAIN}"
+    while (( attempt < max_attempts )); do
+        cert_file=$(find_domain_cert_file "$domain")
+        if [[ -n "$cert_file" && -s "$cert_file" ]]; then
+            echo -e "${GREEN}TLS certificate obtained for ${domain}!${PLAIN}"
+            if command -v openssl >/dev/null 2>&1; then
+                openssl x509 -in "$cert_file" -noout -subject -issuer -dates 2>/dev/null || true
+            fi
+            return 0
+        fi
+        sleep 2
+        attempt=$((attempt + 1))
+    done
+
+    # Fallback: test live TLS handshake on localhost:443 with SNI
+    if command -v openssl >/dev/null 2>&1; then
+        if echo | openssl s_client -servername "$domain" -connect 127.0.0.1:443 2>/dev/null | grep -q "BEGIN CERTIFICATE"; then
+            echo -e "${GREEN}TLS endpoint is active for ${domain}!${PLAIN}"
+            return 0
+        fi
+    fi
+
+    echo -e "${YELLOW}Certificate for ${domain} has not finished issuing yet.${PLAIN}"
+    echo -e "${YELLOW}Caddy will keep retrying automatically in the background. Please ensure:${PLAIN}"
+    echo -e "  1. Domain DNS A/AAAA record points to this server IP."
+    echo -e "  2. Cloud firewall / security group allows TCP 80 and TCP 443."
+    if [[ -f "${CADDY_LOG_DIR}/caddy.log" ]]; then
+        echo -e "${YELLOW}Recent Caddy logs:${PLAIN}"
+        tail -n 15 "${CADDY_LOG_DIR}/caddy.log"
+    elif [[ -n "${CADDY_SYSTEMD_FILE:-}" && -f "$CADDY_SYSTEMD_FILE" ]]; then
+        journalctl -u "$CADDY_SERVICE_NAME" --no-pager -n 15 2>/dev/null || true
+    fi
+    return 1
+}
+
+add_domain() {
+    local preset_domain="${1:-}"
+    if [[ ! -f "$XRAY_CONFIG_FILE" ]]; then
+        echo -e "${RED}Xray is not installed. Please install Xray first.${PLAIN}"
+        return 1
+    fi
+
+    install_caddy || return 1
+    check_port_conflict_for_caddy || return 1
+
+    if ! $IS_ROOT && ! $IS_MACOS; then
+        echo -e "${YELLOW}Note: Non-root Linux requires CAP_NET_BIND_SERVICE on ${CADDY_BIN_PATH} to bind ports 80 and 443.${PLAIN}"
+    fi
+
+    local domain
+    if [[ -n "$preset_domain" ]]; then
+        domain=$(normalize_domain "$preset_domain")
+    else
+        read -p "Enter domain name for Caddy TLS reverse proxy (e.g. proxy.example.com): " domain
+        domain=$(normalize_domain "$domain")
+    fi
+
+    if [[ -z "$domain" ]] || domain_invalid "$domain"; then
+        echo -e "${RED}Invalid domain name: '${domain}'${PLAIN}"
+        return 1
+    fi
+
+    mkdir -p "$CADDY_ETC_DIR"
+    touch "$DOMAINS_FILE"
+
+    if grep -Fxq "$domain" "$DOMAINS_FILE"; then
+        echo -e "${YELLOW}Domain '${domain}' is already configured.${PLAIN}"
+        return 0
+    fi
+
+    check_domain_dns "$domain" || {
+        echo -e "${YELLOW}Cancelled adding domain '${domain}'.${PLAIN}"
+        return 1
+    }
+
+    if [[ ! -f "$CADDY_EMAIL_FILE" ]]; then
+        local email_input
+        read -p "Enter email for ACME certificate notifications (optional, press Enter to skip): " email_input
+        email_input=$(echo "$email_input" | tr -d '[:space:]')
+        if [[ -n "$email_input" ]]; then
+            echo "$email_input" > "$CADDY_EMAIL_FILE"
+        else
+            : > "$CADDY_EMAIL_FILE"
+        fi
+    fi
+
+    open_port 80
+    open_port 443
+
+    local domains_backup caddyfile_backup
+    domains_backup=$(mktemp)
+    caddyfile_backup=$(mktemp)
+    cp "$DOMAINS_FILE" "$domains_backup"
+    [[ -f "$CADDY_CONFIG_FILE" ]] && cp "$CADDY_CONFIG_FILE" "$caddyfile_backup"
+
+    echo "$domain" >> "$DOMAINS_FILE"
+    generate_caddyfile
+
+    if ! validate_caddyfile; then
+        echo -e "${RED}Generated Caddyfile failed validation! Rolling back changes.${PLAIN}"
+        mv "$domains_backup" "$DOMAINS_FILE"
+        if [[ -s "$caddyfile_backup" ]]; then
+            mv "$caddyfile_backup" "$CADDY_CONFIG_FILE"
+        else
+            rm -f "$caddyfile_backup" "$CADDY_CONFIG_FILE"
+        fi
+        return 1
+    fi
+    rm -f "$domains_backup" "$caddyfile_backup"
+
+    reload_or_start_caddy
+
+    if ! is_caddy_running; then
+        echo -e "${RED}Caddy failed to start! Check logs:${PLAIN}"
+        if [[ -n "${CADDY_SYSTEMD_FILE:-}" && -f "$CADDY_SYSTEMD_FILE" ]]; then
+            journalctl -u "$CADDY_SERVICE_NAME" --no-pager -n 15 2>/dev/null || true
+        elif [[ -f "${CADDY_LOG_DIR}/caddy.log" ]]; then
+            tail -n 15 "${CADDY_LOG_DIR}/caddy.log"
+        fi
+        return 1
+    fi
+
+    verify_domain_cert "$domain" || true
+    show_info
+}
+
+remove_domain() {
+    if [[ ! -s "$DOMAINS_FILE" ]]; then
+        echo -e "${YELLOW}No domains are currently configured.${PLAIN}"
+        return
+    fi
+
+    echo -e "${YELLOW}Configured domains:${PLAIN}"
+    local i=1 domains=() line
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        domains+=("$line")
+        echo -e "  ${i}. ${line}"
+        ((i++))
+    done < "$DOMAINS_FILE"
+
+    read -p "Enter domain number to remove (or 'all' to remove all, Enter to cancel): " sel
+    [[ -z "$sel" ]] && return
+
+    if [[ "$sel" == "all" ]]; then
+        : > "$DOMAINS_FILE"
+    elif [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#domains[@]} )); then
+        local target="${domains[$((sel-1))]}"
+        local tmp_file
+        tmp_file=$(mktemp)
+        grep -Fvx -- "$target" "$DOMAINS_FILE" > "$tmp_file" || true
+        mv "$tmp_file" "$DOMAINS_FILE"
+        echo -e "${GREEN}Removed domain: ${target}${PLAIN}"
+    else
+        echo -e "${RED}Invalid selection.${PLAIN}"
+        return
+    fi
+
+    if [[ -s "$DOMAINS_FILE" ]]; then
+        generate_caddyfile
+        if validate_caddyfile; then
+            reload_or_start_caddy
+        else
+            echo -e "${RED}Caddyfile validation failed after removal.${PLAIN}"
+        fi
+    else
+        rm -f "$CADDY_CONFIG_FILE"
+        stop_caddy_service
+        echo -e "${YELLOW}No domains remaining. Caddy service stopped.${PLAIN}"
+    fi
+
+    show_info
+}
+
+check_domains_status() {
+    echo -e "--------------------------------"
+    if is_caddy_installed; then
+        echo -e "Caddy Binary: ${GREEN}${CADDY_BIN_PATH}${PLAIN}"
+    else
+        echo -e "Caddy Binary: ${YELLOW}Not installed${PLAIN}"
+    fi
+    if is_caddy_running; then
+        echo -e "Caddy Status: ${GREEN}Running${PLAIN}"
+    else
+        echo -e "Caddy Status: ${RED}Stopped${PLAIN}"
+    fi
+
+    if [[ ! -s "$DOMAINS_FILE" ]]; then
+        echo -e "Domains:      ${YELLOW}None${PLAIN}"
+        echo -e "--------------------------------"
+        return
+    fi
+
+    echo -e "Configured Domains & Certificates:"
+    local domain cert_file
+    while IFS= read -r domain; do
+        [[ -z "$domain" ]] && continue
+        cert_file=$(find_domain_cert_file "$domain")
+        echo -e "  - ${GREEN}${domain}${PLAIN}"
+        if [[ -n "$cert_file" && -s "$cert_file" ]]; then
+            echo -e "    Cert File: ${cert_file}"
+            if command -v openssl >/dev/null 2>&1; then
+                openssl x509 -in "$cert_file" -noout -issuer -dates 2>/dev/null | sed 's/^/    /'
+            fi
+        else
+            echo -e "    Cert Status: ${YELLOW}Pending / Not found locally${PLAIN}"
+        fi
+    done < "$DOMAINS_FILE"
+    echo -e "--------------------------------"
+}
+
 install_full() {
     install_dependencies
     install_xray_core
@@ -601,10 +1262,18 @@ install_full() {
     open_port $VMESS_PORT
     open_port $VMESS_WS_PORT
     setup_service
+    install_caddy || echo -e "${YELLOW}Warning: Caddy installation failed. You can retry later via menu option 5.${PLAIN}"
     create_shortcut
-    
+
     if is_running; then
-        show_info
+        local init_domain=""
+        read -p "Configure a domain for Caddy TLS reverse proxy now? (Enter domain or press Enter to skip): " init_domain
+        if [[ -n "$init_domain" ]]; then
+            add_domain "$init_domain"
+        else
+            show_info
+            echo -e "${YELLOW}Tip: Run 'xr' and choose option 5 anytime to add a domain with automatic HTTPS certificate.${PLAIN}"
+        fi
     else
         echo -e "${RED}Xray failed to start! Please check logs.${PLAIN}"
         if [[ -f /etc/systemd/system/xray.service ]]; then
@@ -614,7 +1283,7 @@ install_full() {
 }
 
 uninstall_xray() {
-    echo -e "${YELLOW}Uninstalling Xray...${PLAIN}"
+    echo -e "${YELLOW}Uninstalling Xray and Caddy...${PLAIN}"
     if [[ -f "$XRAY_CONFIG_FILE" ]]; then
         PORTS=$(jq -r '.inbounds[].port' "$XRAY_CONFIG_FILE")
         for port in $PORTS; do
@@ -622,30 +1291,39 @@ uninstall_xray() {
         done
     fi
 
+    if [[ -f "$CADDY_CONFIG_FILE" ]] || [[ -s "$DOMAINS_FILE" ]]; then
+        close_port 80
+        close_port 443
+    fi
+
+    stop_caddy_service
     if $IS_MACOS; then
         launchctl unload -w "$LAUNCHD_FILE" >/dev/null 2>&1 || true
-        rm -f "$LAUNCHD_FILE"
+        rm -f "$LAUNCHD_FILE" "$CADDY_LAUNCHD_FILE"
     elif $IS_ROOT && ([[ -f /etc/openwrt_release ]] || [[ -f /etc/alpine-release ]]); then
-        /etc/init.d/xray stop
+        /etc/init.d/xray stop >/dev/null 2>&1 || true
         if command -v rc-update >/dev/null; then
-            rc-update del xray default
+            rc-update del xray default >/dev/null 2>&1 || true
+            rc-update del xray-caddy default >/dev/null 2>&1 || true
         else
-            /etc/init.d/xray disable
+            /etc/init.d/xray disable >/dev/null 2>&1 || true
+            /etc/init.d/xray-caddy disable >/dev/null 2>&1 || true
         fi
-        rm -f /etc/init.d/xray
+        rm -f /etc/init.d/xray /etc/init.d/xray-caddy
     else
-        $SYSTEMCTL_CMD stop xray
-        $SYSTEMCTL_CMD disable xray
-        rm -f "$SYSTEMD_FILE"
+        $SYSTEMCTL_CMD stop xray >/dev/null 2>&1 || true
+        $SYSTEMCTL_CMD disable xray >/dev/null 2>&1 || true
+        [[ -n "${CADDY_SERVICE_NAME:-}" ]] && $SYSTEMCTL_CMD disable "$CADDY_SERVICE_NAME" >/dev/null 2>&1 || true
+        rm -f "$SYSTEMD_FILE" "${CADDY_SYSTEMD_FILE:-}"
         $SYSTEMCTL_CMD daemon-reload
     fi
-    
-    rm -f "$XRAY_BIN_PATH"
-    rm -rf "$XRAY_ETC_DIR"
+
+    rm -f "$XRAY_BIN_PATH" "$CADDY_BIN_PATH"
+    rm -rf "$XRAY_ETC_DIR" "$CADDY_DATA_DIR"
     rm -rf "$XRAY_LOG_DIR"
     rm -f "$XRAY_SHORTCUT_PATH"
-    
-    echo -e "${GREEN}Xray uninstalled.${PLAIN}"
+
+    echo -e "${GREEN}Xray and Caddy uninstalled.${PLAIN}"
 }
 
 port_in_use() {
@@ -745,6 +1423,14 @@ change_port() {
     open_port $NEW_VMESS_WS_PORT
     
     restart_service
+    if [[ -s "$DOMAINS_FILE" ]] && is_caddy_installed; then
+        generate_caddyfile
+        if validate_caddyfile; then
+            reload_or_start_caddy
+        else
+            echo -e "${YELLOW}Warning: Caddyfile validation failed after port change.${PLAIN}"
+        fi
+    fi
     show_info
 }
 
@@ -776,33 +1462,51 @@ toggle_bbr() {
 
 menu() {
     clear 2>/dev/null || true
-    echo -e "Xray VMess Management Script"
+    echo -e "Xray VMess + Caddy Management Script"
     echo -e "--------------------------------"
     if is_running; then
-        echo -e "Status: ${GREEN}Running${PLAIN}"
+        echo -e "Xray Status:  ${GREEN}Running${PLAIN}"
     else
-        echo -e "Status: ${RED}Stopped${PLAIN}"
+        echo -e "Xray Status:  ${RED}Stopped${PLAIN}"
+    fi
+    if is_caddy_running; then
+        echo -e "Caddy Status: ${GREEN}Running${PLAIN}"
+    elif is_caddy_installed; then
+        echo -e "Caddy Status: ${YELLOW}Stopped${PLAIN}"
+    else
+        echo -e "Caddy Status: ${YELLOW}Not Installed${PLAIN}"
+    fi
+    if [[ -s "$DOMAINS_FILE" ]]; then
+        echo -e "Domains:      ${GREEN}$(tr '\n' ',' < "$DOMAINS_FILE" | sed 's/,$//; s/,/, /g')${PLAIN}"
+    else
+        echo -e "Domains:      ${YELLOW}None${PLAIN}"
     fi
     echo -e "--------------------------------"
-    echo -e "1. Install Xray"
-    echo -e "2. Uninstall Xray"
+    echo -e "1. Install Xray (with Caddy)"
+    echo -e "2. Uninstall Xray (and Caddy)"
     echo -e "3. Change Port"
     echo -e "4. Show Info"
+    echo -e "5. Add Domain (Caddy Auto TLS)"
+    echo -e "6. Remove Domain"
+    echo -e "7. Domain & Certificate Status"
     if ! $IS_MACOS && grep -q "net.ipv4.tcp_congestion_control=bbr" /etc/sysctl.conf 2>/dev/null; then
-        echo -e "5. Disable BBR"
+        echo -e "8. Disable BBR"
     else
-        echo -e "5. Enable BBR"
+        echo -e "8. Enable BBR"
     fi
     echo -e "0. Exit"
     echo -e "--------------------------------"
     read -p "Choose an option: " choice
-    
+
     case $choice in
         1) install_full ;;
         2) uninstall_xray ;;
         3) change_port ;;
         4) show_info ;;
-        5) toggle_bbr ;;
+        5) add_domain ;;
+        6) remove_domain ;;
+        7) check_domains_status ;;
+        8) toggle_bbr ;;
         0) exit 0 ;;
         *) echo -e "${RED}Invalid option${PLAIN}" ;;
     esac
